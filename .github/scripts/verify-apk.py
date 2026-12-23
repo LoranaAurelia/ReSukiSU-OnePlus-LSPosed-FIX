@@ -1,11 +1,12 @@
 """Verify with Android build-tools, then pin the sole APK v2 signer."""
 import hashlib
+import io
 from pathlib import Path
 import subprocess
 import sys
 import zipfile
 
-PIN = "73e30952830f20d20a7688dfd4fd1823dc77b4f99b90512dd1a4615d8825b6ae"
+SIZE, PIN = (Path(__file__).resolve().parents[1] / "manager-cert.txt").read_text().split()
 
 
 def records(data, width=4):
@@ -36,7 +37,29 @@ def fingerprint(apk):
     fields = records(signed_data)
     next(fields)
     certificates = next(fields)
-    return hashlib.sha256(next(records(certificates))).hexdigest()
+    cert = next(records(certificates))
+    if len(cert) != int(SIZE):
+        raise ValueError(f"Unexpected certificate length: {len(cert)}")
+    return hashlib.sha256(cert).hexdigest()
+
+
+def verify_modules(apk):
+    checked = 0
+    with zipfile.ZipFile(apk) as archive:
+        for name in archive.namelist():
+            if not name.endswith("/libksud.so") or "/riscv64/" in name:
+                continue
+            with zipfile.ZipFile(io.BytesIO(archive.read(name))) as modules:
+                entries = [n for n in modules.namelist() if n.endswith("_kernelsu.ko")]
+                if not entries:
+                    raise ValueError(f"No kernel modules in {name}")
+                for entry in entries:
+                    if PIN.encode("ascii") + bytes(1) not in modules.read(entry):
+                        raise ValueError(f"Missing signing pin in {name}/{entry}")
+                    checked += 1
+    if not checked and "-riscv64-" not in apk.name:
+        raise ValueError(f"No supported embedded modules in {apk.name}")
+    return checked
 
 
 if __name__ == "__main__":
@@ -51,4 +74,5 @@ if __name__ == "__main__":
         digest = fingerprint(path)
         if digest != PIN:
             sys.exit(f"Unexpected certificate for {path.name}: {digest}")
-        print(f"Verified {path.name}: {digest}")
+        count = verify_modules(path)
+        print(f"Verified {path.name}: {digest}, {count} embedded modules")

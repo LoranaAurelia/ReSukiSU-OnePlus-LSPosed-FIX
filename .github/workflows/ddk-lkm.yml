@@ -54,6 +54,16 @@ jobs:
         test "$sha" = "$GITHUB_SHA"
         echo "Source $sha ($count commits), expected version $((30700 + count))"
 
+    - name: Bind non-PR builds to the pinned Manager certificate
+      if: github.event_name != 'pull_request'
+      run: |
+        read -r size digest < .github/manager-cert.txt
+        test "$size" -gt 0
+        test "$size" -le 1024
+        echo "$digest" | grep -Eq '^[0-9a-f]{64}$'
+        echo "KSU_EXPECTED_SIZE=$size" >> "$GITHUB_ENV"
+        echo "KSU_EXPECTED_HASH=$digest" >> "$GITHUB_ENV"
+
     - name: Build kernelsu.ko
       if: ${{ inputs.arch == 'arm64' }}
       env:
