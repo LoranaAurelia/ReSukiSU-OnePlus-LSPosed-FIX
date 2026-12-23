@@ -10,6 +10,7 @@ on:
       - '.github/workflows/ksud.yml'
       - '.github/workflows/ksuinit.yml'
       - '.github/scripts/repack-ksud.py'
+      - '.github/scripts/verify-apk.py'
       - '.github/riscv64-cargo.toml'
       - 'manager/**'
       - 'kernel/**'
@@ -358,18 +359,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          expected=73e30952830f20d20a7688dfd4fd1823dc77b4f99b90512dd1a4615d8825b6ae
-          signer=$(python3 -c 'import repack_apk; print(repack_apk.find_android_tool("apksigner"))')
           shopt -s failglob
-          for apk in dist/*.apk; do
-            report=$("$signer" verify --print-certs "$apk")
-            digest=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$report")
-            if [[ "$digest" != "$expected" ]]; then
-              echo "::error::Unexpected signing identity for $apk"
-              exit 1
-            fi
-            echo "Verified $apk ($digest)"
-          done
+          python3 .github/scripts/verify-apk.py dist/*.apk
 
       - name: Delete gradle build
         uses: GeekyEggo/delete-artifact@v6
