@@ -59,7 +59,7 @@ __weak void __flush_icache_range(unsigned long start, unsigned long end)
 // init_mm page tables. Returns the physical address on success, or writes
 // a non-zero error to *err. Callers must check *err before using the result,
 // since physical address 0 is a valid address.
-unsigned long phys_from_virt(unsigned long addr, int *err)
+phys_addr_t phys_from_virt(unsigned long addr, int *err)
 {
     struct mm_struct *mm = &init_mm;
     pgd_t *pgd;
@@ -82,7 +82,9 @@ unsigned long phys_from_virt(unsigned long addr, int *err)
     if (p4d_none(*p4d) || p4d_bad(*p4d))
         goto fail;
     pr_info("p4d of 0x%lx p=0x%lx v=0x%lx", addr, (uintptr_t)p4d, (uintptr_t)p4d_val(*p4d));
-#if defined(p4d_leaf)
+
+    // https://github.com/torvalds/linux/commit/e9f6376858b9799148d07e58b72b681d4b8fa4c7
+#if defined(p4d_leaf) && defined(__p4d_to_phys)
     if (p4d_leaf(*p4d)) {
         pr_info("Address 0x%lx maps to a P4D-level huge page\n", addr);
         return __p4d_to_phys(*p4d) + ((addr & ~P4D_MASK));
@@ -143,10 +145,10 @@ fail:
 // However, it's backport to android13-5.10 but not to android12-5.10.
 // https://cs.android.com/android/_/android/kernel/common/+/6d9f07d8f1ffc310a6877153fe882f35ae380799
 // So we need to grep kernel source code to detect which one to use.
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0) || defined(KSU_HAS_NEW_DCACHE_FLUSH)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0) || defined(KSU_FLUSH_DCACHE_AREA_NOT_FOUND)
 #define ksu_flush_dcache(start, sz)                                                                                    \
     ({                                                                                                                 \
-        unsigned long __start = (start);                                                                               \
+        unsigned long __start = (unsigned long)(start);                                                                \
         unsigned long __end = __start + (sz);                                                                          \
         dcache_clean_inval_poc(__start, __end);                                                                        \
     })
@@ -286,7 +288,7 @@ static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
     }
     pr_info("phy addr for patch 0x%lx: 0x%lx\n", p, phy);
 
-    void *map = set_fixmap_offset(FIX_TEXT_POKE0, phy);
+    void *map = (void *)set_fixmap_offset(FIX_TEXT_POKE0, phy);
     pr_info("fixmap addr for patch 0x%lx: 0x%lx\n", p, (unsigned long)map);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
@@ -372,6 +374,41 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
 #else
     return stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
 #endif
+}
+
+/*
+ * Scan the memory region [start, start+size) for a BL instruction whose
+ * branch target equals `target`.  Returns the address of the first matching
+ * instruction, or NULL if none is found.
+ *
+ * AArch64 BL encoding: bits[31:26] = 0b100101, bits[25:0] = imm26.
+ * Branch target = PC + SignExtend(imm26, 26) * 4.
+ */
+void *scan_call_to(void *start, size_t size, void *target)
+{
+    const uint32_t *insn = (const uint32_t *)start;
+    size_t count = size / sizeof(uint32_t);
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        int32_t imm26;
+        void *branch_target;
+
+        /* Check BL opcode: bits[31:26] == 0b100101 */
+        if ((insn[i] & 0xFC000000U) != 0x94000000U)
+            continue;
+
+        /* Sign-extend the 26-bit immediate to 32 bits */
+        imm26 = (int32_t)((insn[i] & 0x03FFFFFFU) << 6) >> 6;
+
+        /* Branch target = PC + imm26 * 4 */
+        branch_target = (void *)((uintptr_t)(&insn[i]) + ((int64_t)imm26 << 2));
+
+        if (branch_target == target)
+            return (void *)&insn[i];
+    }
+
+    return NULL;
 }
 
 #endif /* __aarch64__ */

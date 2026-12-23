@@ -1,11 +1,10 @@
-#[cfg(unix)]
 use std::os::unix::prelude::PermissionsExt;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs::{File, OpenOptions, Permissions, create_dir_all, remove_file, set_permissions, write},
     io::{
         ErrorKind::{AlreadyExists, NotFound},
-        Write,
+        Read, Seek, Write,
     },
     path::{Path, PathBuf},
     process::Command,
@@ -25,6 +24,7 @@ use crate::{
     assets, boot_patch,
     boot_patch::BootRestoreArgs,
     defs,
+    defs::KSU_TEMP_BACKUP_DIR_NAME,
 };
 
 type PropertyReadCallback = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32);
@@ -109,7 +109,6 @@ pub fn ensure_binary<T: AsRef<Path>>(
     }
 
     write(&path, contents)?;
-    #[cfg(unix)]
     set_permissions(&path, Permissions::from_mode(0o755))?;
     Ok(())
 }
@@ -163,8 +162,11 @@ pub fn is_safe_mode() -> bool {
     safemode
 }
 
-pub fn get_zip_uncompressed_size(zip_path: &str) -> Result<u64> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
+/// Calculate the total uncompressed size of all entries in an open archive.
+pub fn get_zip_uncompressed_size<R>(zip: &mut zip::ZipArchive<R>) -> Result<u64>
+where
+    R: Read + Seek,
+{
     let total = (0..zip.len())
         .map(|i| zip.by_index(i).map(|f| f.size()))
         .sum::<zip::result::ZipResult<u64>>()?;
@@ -229,14 +231,16 @@ fn link_ksud_to_bin() -> Result<()> {
     Ok(())
 }
 
-pub fn install(libadbroot: Option<PathBuf>) -> Result<()> {
+pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Result<()> {
     ensure_dir_exists(defs::ADB_DIR)?;
     let _ = std::fs::remove_file(defs::DAEMON_PATH);
     std::fs::copy(
-        std::env::current_exe().with_context(|| "Failed to get self exe path")?,
+        // We should use /proc/self/exe, DO NOT resolve the real path
+        // So that if someone execute /data/adb/ksud install, ksud won't be removed unexpectedly
+        "/proc/self/exe",
         defs::DAEMON_PATH,
     )?;
-    restorecon::lsetfilecon(defs::DAEMON_PATH, restorecon::ADB_CON)?;
+    restorecon::lsetfilecon(defs::DAEMON_PATH, restorecon::KSU_CON)?;
     // install binary assets
     assets::ensure_binaries(false).with_context(|| "Failed to extract assets")?;
 
@@ -247,6 +251,29 @@ pub fn install(libadbroot: Option<PathBuf>) -> Result<()> {
         let _ = std::fs::remove_file(defs::LIBADBROOT_PATH);
         let _ = std::fs::copy(libadbroot, defs::LIBADBROOT_PATH);
     }
+
+    if let Some(data_path) = data_path {
+        let backup_path = data_path.join(KSU_TEMP_BACKUP_DIR_NAME);
+        if backup_path.is_dir() {
+            for ent in backup_path.read_dir()? {
+                let ent = ent?;
+                if ent.file_type().is_ok_and(|v| v.is_file()) {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    let target = format!("{}{name}", defs::KSU_BACKUP_DIR);
+                    if name.starts_with(defs::KSU_BACKUP_FILE_PREFIX)
+                        && std::fs::rename(ent.path(), &target).is_err()
+                    {
+                        std::fs::copy(ent.path(), &target).with_context(|| {
+                            format!("failed to move {} -> {target}", ent.path().display())
+                        })?;
+                        log::info!("move boot backup {name}");
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&backup_path)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -260,6 +287,7 @@ pub fn uninstall(package_name: &str) -> Result<()> {
     std::fs::remove_dir_all(defs::WORKING_DIR).ok();
     std::fs::remove_file(defs::DAEMON_PATH).ok();
     std::fs::remove_dir_all(defs::MODULE_DIR).ok();
+    std::fs::remove_dir_all(defs::PREINIT_DIR_VOLD).ok();
     std::fs::remove_dir_all(defs::PREINIT_DIR_WATCHDOG).ok();
     std::fs::remove_dir_all(defs::PREINIT_DIR_DEFAULT).ok();
     println!("- Restore boot image..");

@@ -15,12 +15,28 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use memmap2::{Mmap, MmapOptions};
 use regex_lite::Regex;
 
+use crate::feature_id::{FeatureId, parse_feature_id};
 use crate::{assets, banner};
+
+const KSU_BLOCK_MODULES_CONFIG: &str = "ksu_block_modules";
+const KSU_BLOCK_MODULES_MAX_LEN: usize = 255;
+
+fn valid_block_modules(modules: &str) -> bool {
+    modules.len() <= KSU_BLOCK_MODULES_MAX_LEN
+        && (modules.is_empty()
+            || modules.split(',').all(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-')
+            }))
+}
 
 #[cfg(target_os = "android")]
 mod android {
+    use rustix::process::getuid;
     use std::{
-        fs::OpenOptions,
+        fs::{File, OpenOptions},
         io::Write,
         os::fd::AsRawFd,
         path::{Path, PathBuf},
@@ -33,11 +49,14 @@ mod android {
 
     use super::{PermissionsExt, Result};
     use crate::android::utils;
-    pub(super) use crate::defs::{BACKUP_FILENAME, KSU_BACKUP_DIR, KSU_BACKUP_FILE_PREFIX};
+    pub(super) use crate::defs::{
+        BACKUP_FILENAME, DEFAULT_PACKAGE_NAME, KSU_BACKUP_DIR, KSU_BACKUP_FILE_PREFIX,
+        KSU_TEMP_BACKUP_DIR_NAME,
+    };
 
     pub(super) fn ensure_gki_kernel() -> Result<()> {
         let version = get_kernel_version()?;
-        let is_gki = version.0 == 5 && version.1 >= 10 || version.2 > 5;
+        let is_gki = version.0 == 5 && version.1 >= 10 || version.0 > 5;
         ensure!(is_gki, "only support GKI kernel");
         Ok(())
     }
@@ -66,13 +85,18 @@ mod android {
     }
 
     fn parse_kmi(version: &str) -> Result<String> {
-        let re = Regex::new(r"(.* )?(\d+\.\d+)(\S+)?(android\d+)(.*)")?;
+        let re = Regex::new(r"(.* )?(\d+\.\d+)(\S+)?(android\d+)(?:-(\d+))?(.*)")?;
         let cap = re
             .captures(version)
             .ok_or_else(|| anyhow::anyhow!("Failed to get KMI from boot/modules"))?;
         let android_version = cap.get(4).map_or("", |m| m.as_str());
         let kernel_version = cap.get(2).map_or("", |m| m.as_str());
-        Ok(format!("{android_version}-{kernel_version}"))
+        let generation = cap.get(5).and_then(|m| m.as_str().parse().ok());
+        Ok(super::format_kmi(
+            android_version,
+            kernel_version,
+            generation,
+        ))
     }
 
     fn parse_kmi_from_uname() -> Result<String> {
@@ -121,17 +145,43 @@ mod android {
         Ok(base16ct::lower::encode_string(&result))
     }
 
-    pub(super) fn do_backup(cpio: &mut Cpio, image: &Path) -> Result<()> {
-        let sha1 = calculate_sha1(image)?;
+    fn find_backup_location(sha1: &String) -> Result<(File, String)> {
         let filename = format!("{KSU_BACKUP_FILE_PREFIX}{sha1}");
-
-        println!("- Backup stock boot image");
         let target = format!("{KSU_BACKUP_DIR}{filename}");
-        let mut target_file = OpenOptions::new()
+        if let Ok(target_file) = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
-            .open(&target)?;
+            .open(&target)
+        {
+            return Ok((target_file, target));
+        }
+
+        // We have no permission to access /data/adb
+        // Save it to /data/user_de/$USER/$PKG/boot_backup
+        let user_id = getuid().as_raw() / 100_000;
+
+        let backup_dir =
+            format!("/data/user_de/{user_id}/{DEFAULT_PACKAGE_NAME}/{KSU_TEMP_BACKUP_DIR_NAME}");
+        std::fs::remove_dir_all(&backup_dir).ok();
+        std::fs::create_dir(&backup_dir)?;
+        let backup_file = format!("{backup_dir}/{filename}");
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&backup_file)
+        {
+            return Ok((file, backup_file));
+        }
+        bail!("Both /data/adb/ksu and {backup_dir} are not accessible!")
+    }
+
+    pub(super) fn do_backup(cpio: &mut Cpio, image: &Path) -> Result<()> {
+        let sha1 = calculate_sha1(image)?;
+        let (mut target_file, target) = find_backup_location(&sha1)?;
+        println!("- Backup stock boot image");
+
         let mut source = OpenOptions::new()
             .create(false)
             .truncate(false)
@@ -302,8 +352,33 @@ fn map_file(file: &PathBuf) -> Result<Mmap> {
     Ok(mmap)
 }
 
+/// KMIs whose ABI broke within one Android release, so modules are built per
+/// KMI generation (named `<kmi>-kg<generation>`). Generations are ascending.
+const KMI_GENERATIONS: &[(&str, &[u32])] = &[("android17-6.18", &[5, 6])];
+
+/// Formats a KMI name such as `android15-6.6`, appending `-kg<N>` for KMIs
+/// listed in [`KMI_GENERATIONS`]. The newest generation not exceeding the
+/// running one is chosen; an unknown generation selects the newest.
+pub fn format_kmi(android_version: &str, kernel_version: &str, generation: Option<u32>) -> String {
+    let kmi = format!("{android_version}-{kernel_version}");
+    let Some((_, generations)) = KMI_GENERATIONS.iter().find(|(name, _)| *name == kmi) else {
+        return kmi;
+    };
+    let chosen = generation
+        .and_then(|current| generations.iter().rev().find(|g| **g <= current))
+        .or_else(|| match generation {
+            Some(_) => generations.first(),
+            None => generations.last(),
+        });
+    match chosen {
+        Some(g) => format!("{kmi}-kg{g}"),
+        None => kmi,
+    }
+}
+
 pub fn parse_kmi(buffer: &[u8]) -> Result<String> {
-    let re = Regex::new(r"(\d+\.\d+)(?:\S+)?(android\d+)").context("Failed to compile regex")?;
+    let re = Regex::new(r"(\d+\.\d+)(?:\S+)?(android\d+)(?:-(\d+))?")
+        .context("Failed to compile regex")?;
     buffer
         .windows(4)
         .enumerate()
@@ -323,10 +398,11 @@ pub fn parse_kmi(buffer: &[u8]) -> Result<String> {
                 && let Some(caps) = re.captures(s)
                 && let (Some(kernel_version), Some(android_version)) = (caps.get(1), caps.get(2))
             {
-                Some(format!(
-                    "{}-{}",
+                let generation = caps.get(3).and_then(|m| m.as_str().parse().ok());
+                Some(format_kmi(
                     android_version.as_str(),
-                    kernel_version.as_str()
+                    kernel_version.as_str(),
+                    generation,
                 ))
             } else {
                 None
@@ -419,6 +495,11 @@ pub struct BootPatchArgs {
     #[arg(short, long, default_value = "false")]
     pub flash: bool,
 
+    /// Force backup source image as stock image
+    #[cfg(target_os = "android")]
+    #[arg(long, default_value = "false")]
+    pub backup: bool,
+
     /// output path, if not specified, will use current directory
     #[arg(short, long, default_value = None)]
     pub out: Option<PathBuf>,
@@ -436,9 +517,8 @@ pub struct BootPatchArgs {
     #[arg(long, default_value = None)]
     pub out_name: Option<String>,
 
-    /// Always allow shell to get root permission
-    #[arg(long, default_value = "false")]
-    allow_shell: bool,
+    #[command(flatten)]
+    config: KsuConfigArgs,
 
     /// Force enable adbd and disable adbd auth
     #[arg(long, default_value = "false")]
@@ -456,9 +536,13 @@ pub struct BootPatchArgs {
     #[arg(long, default_value = "false")]
     no_install: bool,
 
-    /// Do not load custom rc
-    #[arg(long, default_value = "false")]
-    no_custom_rc: bool,
+    /// Block what module loading
+    #[arg(
+        long,
+        value_name = "NAMES",
+        default_value = "vr,vklp,vklp_smaps_rollup,oplus_secure_guard,oplus_secure_guard_new,mkp"
+    )]
+    block_modules: Option<String>,
 
     #[cfg(not(target_os = "android"))]
     #[arg(long, default_value = "aarch64")]
@@ -467,6 +551,71 @@ pub struct BootPatchArgs {
     /// Patching ramdisk instead of boot image. This is used for AVD ramdisk
     #[arg(long, default_value = "false")]
     ramdisk: bool,
+}
+
+/// KernelSU module params, stored in ramdisk `/ksu_config` (boot-patch) or the
+/// injected capsule (boot-patch-v2).
+#[derive(clap::Args, Debug, Default)]
+pub struct KsuConfigArgs {
+    /// Always allow shell to get root permission
+    #[arg(long, default_value = "false")]
+    allow_shell: bool,
+
+    /// Do not load custom rc
+    #[arg(long, default_value = "false")]
+    no_custom_rc: bool,
+
+    /// Do not run module preinit actions
+    #[arg(long, default_value = "false")]
+    no_preinit: bool,
+
+    /// Force a kernel feature to a value at boot, e.g. `su_compat=0`.
+    /// Forced features can not be changed or loaded by userspace. Can be repeated.
+    #[arg(long, value_name = "FEATURE=VALUE", value_parser = parse_force_feature)]
+    force_feature: Vec<(FeatureId, u64)>,
+}
+
+impl KsuConfigArgs {
+    /// Set the full state of these options in `config`, other entries are kept.
+    pub fn apply(&self, config: &mut Vec<String>) {
+        set_config_flag(config, "no custom rc", "norc=1", self.no_custom_rc);
+        set_config_flag(config, "allow shell", "allow_shell=1", self.allow_shell);
+        set_config_flag(config, "no preinit", "preinit=0", self.no_preinit);
+
+        config.retain(|v| !v.starts_with("force_feature="));
+        if !self.force_feature.is_empty() {
+            let mut entries = Vec::with_capacity(self.force_feature.len());
+            for (feature_id, value) in &self.force_feature {
+                println!("- Forcing feature {} to {value}", feature_id.name());
+                entries.push(format!("{}:{value}", feature_id.name()));
+            }
+            config.push(format!("force_feature={}", entries.join(",")));
+        }
+    }
+}
+
+fn set_config_flag(config: &mut Vec<String>, name: &str, value: &str, add: bool) {
+    let has_value = config.iter().any(|v| v == value);
+
+    if add {
+        println!("- Adding {name} config");
+        if !has_value {
+            config.push(value.to_owned());
+        }
+    } else if has_value {
+        println!("- Removing {name} config");
+        config.retain(|v| v != value);
+    }
+}
+
+fn parse_force_feature(s: &str) -> Result<(FeatureId, u64)> {
+    let (name, value) = s
+        .split_once('=')
+        .context("expected FEATURE=VALUE, e.g. su_compat=0")?;
+    let value = value
+        .parse()
+        .with_context(|| format!("invalid value for feature {name}: {value}"))?;
+    Ok((parse_feature_id(name)?, value))
 }
 
 pub fn patch(args: BootPatchArgs) -> Result<()> {
@@ -479,22 +628,31 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
             out,
             kmi,
             out_name,
-            allow_shell,
+            config,
             enable_adbd,
             adb_debug_prop,
             cmdline,
             no_install,
+            block_modules,
             #[cfg(target_os = "android")]
             ota,
             #[cfg(target_os = "android")]
             flash,
             #[cfg(target_os = "android")]
+            backup,
+            #[cfg(target_os = "android")]
             partition,
-            no_custom_rc,
             #[cfg(not(target_os = "android"))]
             arch,
             ramdisk,
         } = args;
+
+        if let Some(modules) = &block_modules {
+            ensure!(
+                valid_block_modules(modules),
+                "blocked preset module list must be at most 255 bytes and contain only letters, digits, '_' or '-'"
+            );
+        }
 
         println!("{}", banner::print_banner());
 
@@ -524,9 +682,12 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
             );
         }
 
+        // None means --no-install: preserve the marker for the existing LKM.
+        let bundled_lkm = (!no_install).then_some(kmod.is_none());
+
         let kmi = kmi.map_or_else(
             || -> Result<_> {
-                if kmod.is_some() {
+                if kmod.is_some() || (no_install && image.is_some()) {
                     return Ok(String::new());
                 }
                 #[cfg(target_os = "android")]
@@ -591,10 +752,13 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
         println!("- Parsing boot image");
 
         let boot_image_data = map_file(&boot_image_file)?;
-        let boot_image = if ramdisk {
-            BootImage::parse_raw_ramdisk(&boot_image_data)?
+        let boot_image = match if ramdisk {
+            BootImage::parse_raw_ramdisk(&boot_image_data)
         } else {
-            BootImage::parse(&boot_image_data)?
+            BootImage::parse(&boot_image_data)
+        } {
+            Ok(b) => b,
+            Err(e) => bail!("Failed to parse boot iamge, boot image maybe is empty, {e}"),
         };
         enforce_bootimage_version(&boot_image)?;
 
@@ -677,8 +841,7 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
             cpio.add("kernelsu.ko", CpioEntry::regular(0o755, kernelsu_ko))?;
 
             #[cfg(target_os = "android")]
-            if !is_kernelsu_patched
-                && flash
+            if (backup || (!is_kernelsu_patched && flash))
                 && let Err(e) = do_backup(&mut cpio, &boot_image_file)
             {
                 println!("- Backup stock image failed: {e:?}");
@@ -692,22 +855,10 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
             .map(|v| v.split(' ').map(std::borrow::ToOwned::to_owned).collect())
             .unwrap_or_default();
 
-        let mut apply_config = |name: &str, value: &str, add: bool| {
-            let has_value = ksu_config.iter().any(|v| v == value);
-
-            if add {
-                println!("- Adding {name} config");
-                if !has_value {
-                    ksu_config.push(value.to_owned());
-                }
-            } else if has_value {
-                println!("- Removing {name} config");
-                ksu_config.retain(|v| v != value);
-            }
-        };
-
-        apply_config("no custom rc", "norc=1", no_custom_rc);
-        apply_config("allow shell", "allow_shell=1", allow_shell);
+        config.apply(&mut ksu_config);
+        if let Some(bundled) = bundled_lkm {
+            set_config_flag(&mut ksu_config, "bundled LKM", "bundled=1", bundled);
+        }
 
         if ksu_config.is_empty() {
             cpio.rm("ksu_config", false);
@@ -718,6 +869,16 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
 
         // remove legacy config file
         cpio.rm("allow_shell", false);
+
+        if let Some(modules) = block_modules {
+            if !modules.is_empty() {
+                println!("- Blocking modules: {modules}");
+            }
+            cpio.add(
+                KSU_BLOCK_MODULES_CONFIG,
+                CpioEntry::regular(0o644, Box::new(modules.into_bytes())),
+            )?;
+        }
 
         if enable_adbd || adb_debug_prop.is_some() {
             println!("- Adding adb_debug props");
@@ -774,9 +935,6 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
             println!("- Flashing new boot image");
             let bootdevice = boot_image_file.display().to_string();
             flash_partition(&bootdevice, &new_boot_bytes)?;
-            if ota {
-                post_ota()?;
-            }
             if ota {
                 post_ota()?;
             }
@@ -990,4 +1148,47 @@ fn rebuild_without_ksu(
     let mut buf = Cursor::new(Vec::<u8>::new());
     patcher.patch(&mut buf)?;
     Ok(buf.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_kmi, parse_kmi};
+
+    #[test]
+    fn kmi_without_generation_split_is_unchanged() {
+        assert_eq!(format_kmi("android15", "6.6", Some(1)), "android15-6.6");
+        assert_eq!(format_kmi("android16", "6.12", None), "android16-6.12");
+    }
+
+    #[test]
+    fn kmi_generation_split_picks_matching_build() {
+        assert_eq!(
+            format_kmi("android17", "6.18", Some(5)),
+            "android17-6.18-kg5"
+        );
+        assert_eq!(
+            format_kmi("android17", "6.18", Some(6)),
+            "android17-6.18-kg6"
+        );
+        assert_eq!(
+            format_kmi("android17", "6.18", Some(7)),
+            "android17-6.18-kg6"
+        );
+        assert_eq!(
+            format_kmi("android17", "6.18", Some(0)),
+            "android17-6.18-kg5"
+        );
+        assert_eq!(format_kmi("android17", "6.18", None), "android17-6.18-kg6");
+    }
+
+    #[test]
+    fn kmi_generation_parsed_from_kernel_banner() {
+        let banner =
+            b"\0Linux version 6.18.32-android17-5-g0123456789ab-4k (build-user@build-host)\0";
+        assert_eq!(parse_kmi(banner).unwrap(), "android17-6.18-kg5");
+        let banner = b"\0Linux version 6.18.65-android17-6-gabcdef012345 (build-user@build-host)\0";
+        assert_eq!(parse_kmi(banner).unwrap(), "android17-6.18-kg6");
+        let banner = b"\0Linux version 6.6.50-android15-8-gabcdef012345 (build-user@build-host)\0";
+        assert_eq!(parse_kmi(banner).unwrap(), "android15-6.6");
+    }
 }

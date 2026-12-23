@@ -1,6 +1,6 @@
 pub mod magica;
 
-use std::process::Command;
+use std::{process::Command, time::Instant};
 
 use anyhow::{Context, Result};
 use log::{info, warn};
@@ -9,7 +9,7 @@ use rustix::cstr;
 use crate::{
     android::{
         dynamic_manager, init_event,
-        module::{handle_updated_modules, metamodule, prune_modules},
+        module::{ScriptWait, handle_updated_modules, metamodule, prune_modules},
         restorecon, utils,
     },
     assets, defs,
@@ -67,6 +67,7 @@ pub fn run(package_name: &str, kmi: Option<String>, allow_shell: bool) -> Result
 
         // 4. Load kernelsu.ko from memory with manual relocation
         info!("Loading kernelsu.ko for KMI {kmi}...");
+        // bundled flag is meaningless in jailbreak mode since we can't flash boot to update it.
         let params = if allow_shell {
             cstr!("allow_shell=1")
         } else {
@@ -81,13 +82,18 @@ pub fn run(package_name: &str, kmi: Option<String>, allow_shell: bool) -> Result
     // will be blocked by SELinux because its fsec->sid is still u:r:su:s0 instead of u:r:ksu:s0.
     utils::reset_std()?;
 
+    // Late-load inherits the caller's mount namespace, so switch to init's.
+    utils::switch_mnt_ns(1).context("Failed to switch to init mount namespace")?;
+
     utils::umask(0);
 
     if let Err(e) = crate::android::module::module_config::clear_all_temp_configs() {
         warn!("clear temp configs failed: {e}");
     }
 
-    utils::install(None).context("Failed to install ksud")?;
+    utils::install(None, None).context("Failed to install ksud")?;
+
+    crate::android::hot_install::clean_trash();
 
     // 5. Handle module updates
     if let Err(e) = handle_updated_modules() {
@@ -112,12 +118,14 @@ pub fn run(package_name: &str, kmi: Option<String>, allow_shell: bool) -> Result
     }
 
     // 7. Initialize features
+    crate::android::feature::init_forced_features();
     if let Err(e) = crate::android::feature::init_features() {
         warn!("init features failed: {e}");
     }
 
-    // 8. Execute late-load stage scripts (blocking)
-    init_event::run_stage("late-load", true);
+    // 8. Execute late-load stage scripts with a shared boot deadline
+    let wait = ScriptWait::Until(Instant::now() + defs::BOOT_STAGE_TIMEOUT);
+    init_event::run_stage("late-load", wait);
 
     // 9. Load system.prop
     if let Err(e) = crate::android::module::load_system_prop() {
@@ -134,7 +142,7 @@ pub fn run(package_name: &str, kmi: Option<String>, allow_shell: bool) -> Result
     }
 
     // 12. Execute post-mount stage scripts (blocking)
-    init_event::run_stage("post-mount", true);
+    init_event::run_stage("post-mount", wait);
 
     // The normal late-load path reaches Android after zygote/system_server have already
     // been created. Zygisk-based frameworks can therefore start their daemons here but
