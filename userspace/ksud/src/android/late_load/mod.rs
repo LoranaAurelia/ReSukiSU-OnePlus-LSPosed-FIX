@@ -144,29 +144,22 @@ pub fn run(package_name: &str, kmi: Option<String>, allow_shell: bool) -> Result
     // 12. Execute post-mount stage scripts (blocking)
     init_event::run_stage("post-mount", wait);
 
-    // The normal late-load path reaches Android after zygote/system_server have already
-    // been created. Zygisk-based frameworks can therefore start their daemons here but
-    // still fail to attach their bridge to the already-running system_server.
-    //
-    // On the OnePlus temporary-root path this is also a bad time to restart the Manager:
-    // an app-context libksud may be killed by Android seccomp while attempting the KSU
-    // reboot-syscall fd handshake. Keep the Manager stopped and launch the existing
-    // KernelSU emulated userspace reboot from this root daemon context instead.
-    // soft_reboot() replays post-fs-data, restarts Android userspace, then runs service
-    // and boot-completed stages against a fresh zygote/system_server.
-    info!("OnePlus late-load compatibility: starting emulated userspace reboot...");
-    let _ = Command::new("am")
+    // One request per completed late-load invocation, with no automatic retry.
+    // A later invocation is independent, even during the same kernel boot.
+    let status = Command::new("am")
         .args(["force-stop", package_name])
-        .status();
+        .status()
+        .context("Failed to launch Manager force-stop")?;
+    anyhow::ensure!(status.success(), "Manager force-stop failed: {status}");
 
-    let child = Command::new(defs::DAEMON_PATH)
+    info!("OnePlus late-load compatibility: requesting emulated userspace reboot...");
+    let status = Command::new(defs::DAEMON_PATH)
         .arg("soft-reboot")
-        .spawn()
+        .status()
         .context("Failed to launch post-late-load soft reboot")?;
-    info!(
-        "OnePlus late-load compatibility: soft-reboot worker started, pid={}",
-        child.id()
-    );
+    anyhow::ensure!(status.success(), "Soft reboot launcher failed: {status}");
+    // The worker daemonizes. Its launcher cannot confirm Android boot completion.
+    info!("Soft reboot launcher exited successfully");
 
     Ok(())
 }
